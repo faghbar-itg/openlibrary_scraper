@@ -1,0 +1,150 @@
+OpenLibrary Scraper: Proxy Usage
+================================
+
+Scope
+-----
+
+This scraper sends every OpenLibrary HTTP request through the configured Node4
+proxy. The proxy does not guarantee that bot detection or server blocking will
+never happen. It reduces the risk of direct-IP blocking and should be combined
+with the rate limiting, retries, realistic request headers, and bounded error
+handling described below.
+
+Configuration
+-------------
+
+Configure these values in the repository .env file:
+
+NODE4_HOST=
+NODE4_PORT=
+NODE4_USERNAME=
+NODE4_PASSWORD=
+
+All four values are required. load_settings() in config/settings.py validates
+them and builds one authenticated proxy URL:
+
+http://<URL-encoded-username>:<URL-encoded-password>@<host>:<port>
+
+The username and password are encoded with urllib.parse.quote before they are
+inserted into the URL. The resulting proxy URL is kept in Settings.proxy_url.
+It is not logged or written to the output JSON.
+
+Request Routing
+---------------
+
+OpenLibrarySearchClient receives Settings.proxy_url and stores it as:
+
+self.proxy_map = {
+    "http": proxy_url,
+    "https": proxy_url,
+}
+
+This same proxy map is passed to every requests.Session.get call:
+
+response = self.session.get(
+    url,
+    params=params,
+    proxies=self.proxy_map,
+    timeout=self.timeout,
+)
+
+The session is shared across the initial search and pagination requests, and
+the proxy map is included for both HTTP and HTTPS traffic. There is no direct
+requests call and no direct-connection fallback.
+
+Startup Connectivity Check
+--------------------------
+
+After configuration is loaded, the scraper sends one request to
+https://httpbin.org/ip before reading the workbook or searching titles. This
+check uses the same OpenLibrarySearchClient, requests.Session, and HTTP/HTTPS
+proxy map as the scraping requests.
+
+The logs report the test status and a validated public exit IP when the
+endpoint returns one. A failed test is logged clearly, but does not stop the
+run; subsequent scraping requests still explicitly use the configured proxy.
+There is no direct-connection fallback. The startup check confirms connectivity
+to the IP-check endpoint, not guaranteed access to OpenLibrary.
+
+Request Logs
+------------
+
+Before each OpenLibrary request, logs identify the search title and page and
+confirm whether both proxy mappings are configured. This is a configuration
+check only; it is not presented as proof of the network route. After receiving
+a response, logs include HTTP status, final URL, redirect status, content
+type, response length, and request duration. Proxy credentials are not logged.
+
+Proxy and server errors are identified separately: HTTP 407 is a proxy
+authentication failure, HTTP 429 is rate limiting, HTTP 5xx is a server-side
+error, and proxy/network timeouts are reported as transport failures. Unexpected
+HTML and parse errors include a sanitized preview capped at 300 characters.
+
+Bot-Detection and Blocking Controls
+-----------------------------------
+
+1. Browser-style headers
+
+   The shared requests.Session sends a consistent User-Agent, Accept, and
+   Accept-Language header. This makes requests look more like normal browser
+   traffic than a default requests client, but it is not proof that requests
+   cannot be identified or blocked.
+
+2. Sequential requests
+
+   Requests are processed sequentially. No concurrent requests are used.
+
+3. Configurable request delay
+
+   REQUEST_DELAY defaults to 30 seconds. Before every OpenLibrary search
+   request, including pagination and retries, the client checks time elapsed
+   since the previous request and sleeps only for the remaining delay. The
+   initial httpbin.org connectivity check and first OpenLibrary request are
+   not delayed. Existing retry backoff counts toward the interval.
+
+4. Exponential backoff
+
+   Failed retryable requests wait longer between attempts. The backoff starts
+   at approximately one second for the first retry and grows to a maximum of
+   60 seconds. A small random delay is added to avoid synchronized retries.
+   When the server sends Retry-After, the client uses that value instead.
+
+5. Bounded retries
+
+   MAX_RETRIES is configurable and limits the number of additional attempts.
+   Each title has a finite retry budget. The scraper does not loop forever.
+
+6. Retryable status handling
+
+   HTTP 429 and HTTP 5xx responses are retried with backoff.
+
+   HTTP 407 means the Node4 proxy rejected the credentials. The client reports
+   it as an authentication failure immediately instead of exposing credentials
+   or starting an infinite retry loop.
+
+   Other status codes, invalid HTML, parsing failures, timeouts, connection
+   errors, and proxy errors are surfaced as bounded errors. A failure for one
+   title does not stop the remaining titles.
+
+7. Final results are preserved
+
+   progress is saved after each title. If a later title fails, the previous
+   successful search results remain in data/output/final_books.json.
+
+Proxy and server restrictions
+-----------------------------
+
+Do not rotate credentials or use more proxies unless those proxies are
+legitimate and explicitly authorized. Do not bypass rate limits or disregard
+OpenLibrary terms of service. If 429 responses continue, stop the run and
+review the Retry-After value and your request volume.
+
+Running
+-------
+
+From the repository root:
+
+python main.py
+
+The start log confirms when configuration is loaded. Request logs confirm each
+search page and attempt, but credential values are never printed.

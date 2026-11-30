@@ -1,618 +1,329 @@
-# Task: Simplify and Refactor the Entire OpenLibrary Scraper
+# OpenLibrary HTML Scraper - New Implementation
 
-## 1. Main Objective
+## 1. Project Objective
 
-I want you to refactor the entire project to make it extremely simple, readable, and easy to understand.
 
-The current implementation works, but its architecture is unnecessarily complicated for the actual task.
 
-It contains too many files, too many small functions, excessive abstractions, and unnecessary layers of communication between modules.
+This is a new scraping approach compared to the previous JSON API implementation.
 
-**The goal is NOT to build a more sophisticated system. The goal is to build the simplest professional implementation that correctly performs the required task.**
+Previously, the scraper used OpenLibrary APIs that returned JSON and extracted detailed book information from individual book pages.
 
-The final code must be understandable and reviewable by a fresh software engineer who is still developing programming experience.
+Now, we want to use OpenLibrary HTML search pages and extract information directly from the search results.
 
-I want to be able to open the project, start from `main.py`, and understand exactly what happens, follow every function call, trace every API request and response, and understand where every result goes.
+**Important:** Understand the existing project before making changes. Preserve its architecture, execution workflow, file structure, and existing infrastructure wherever possible.
 
-Prioritize simplicity, readability, and maintainability over architectural complexity.
+Do not rewrite the entire project or introduce unnecessary complexity.
 
----
+## 2. Input Processing
 
-## 2. Strict File Structure
+Use the existing input file and its current reading mechanism.
 
-Keep the production Python implementation in a small set of files, grouped into three responsibility-based folders.
+For each input record:
 
-Use this structure:
-
-```text
-project/
-│
-├── main.py
-├── config/
-│   └── settings.py
-├── requests_apis/
-│   └── requests_handler.py
-├── processing/
-│   ├── data_processor.py
-│   └── storage.py
-│
-├── .env
-├── .env.example
-├── requirements.txt
-├── README.md
-│
-├── data/
-│   └── input/
-│       └── books.xlsx
-│
-└── data/
-    └── output/
-```
-
-Responsibilities:
-
-### 1. main.py
-The main entry point.
-
-Responsible for:
-- Starting the application.
-- Loading settings.
-- Initializing logging.
-- Reading the input.
-- Calling the main processing workflow.
-- Printing the final execution summary.
-- Handling top-level errors.
-
-Keep the execution flow visible and easy to follow.
-
-### 2. config/settings.py
-Responsible for:
-- Loading environment variables.
-- Reading Node4 proxy credentials.
-- Constructing the proxy configuration.
-- Defining API settings.
-- Defining pagination settings.
-- Defining matching thresholds.
-- Validating required configuration.
-
-Do not create unnecessary configuration classes or abstractions.
-
-### 3. requests_apis/requests_handler.py
-Responsible for ALL HTTP communication with Open Library.
-
-This includes:
-- Preparing Search API parameters.
-- Sending Search API requests.
-- Handling pagination-related API requests.
-- Retries and timeouts.
-- Handling HTTP errors.
-- Receiving and validating JSON responses.
-- Fetching Work details.
-- Fetching Edition pages.
-
-Keep all API-related operations in this file.
-
-I want to clearly see where requests are created, sent, received, and returned.
-
-### 4. processing/data_processor.py
-Responsible for the actual data-processing workflow.
-
-This includes:
-- Reading the Excel input.
-- Validating input records.
-- Normalizing titles and authors.
-- Building search queries.
-- Processing Search API results.
-- Matching input books with Open Library Works.
-- Calculating match scores.
-- Selecting the best Work.
-- Selecting the best Edition.
-- Building the final metadata records.
-- Managing the sequential processing of books.
-
-Avoid splitting these operations into many unnecessary helper modules.
-
-### 5. processing/storage.py
-Responsible for:
-- Saving final results.
-- Updating the checkpoint.
-- Resuming interrupted executions.
-- Exporting Excel, CSV, and JSON files.
-- Creating the execution report.
-
-Keep storage operations straightforward.
-
-**Important:** This is the maximum number of production Python files, not a target that must be filled unnecessarily. If two responsibilities can be combined without making the code harder to read, prefer the simpler solution.
-
-The user explicitly requested removing all test files; do not restore them unless asked.
-
----
-
-## 3. Eliminate Unnecessary Complexity
-
-Review the entire existing codebase and identify unnecessary complexity.
-
-Specifically:
-
-### A. Too Many Functions
-
-I do not want a function for every two or three lines of code.
-
-Avoid creating functions that:
-- Only return another function's result without adding meaningful value.
-- Simply pass parameters to another function.
-- Perform a trivial operation used only once.
-- Exist only to create additional architectural layers.
-- Make the execution flow harder to follow.
-
-Combine related operations when this makes the code easier to understand.
-
-However, do not combine everything into one enormous function.
-
-Create functions when they represent a meaningful operation or make the code easier to read.
-
-### B. Avoid Unnecessary Abstractions
-
-Remove unnecessary:
-- Classes.
-- Interfaces.
-- Service layers.
-- Wrapper functions.
-- Data-transfer objects.
-- Dependency injection structures.
-- Complex inheritance.
-- Generic frameworks.
-- Overengineered error-handling systems.
-
-Use straightforward Python functions, dictionaries, lists, and simple classes only when genuinely necessary.
-
-Do not introduce design patterns just for the sake of using design patterns.
-
-### C. Avoid Unnecessary Data Structures
-
-Do not create multiple representations of the same data unless there is a clear reason.
-
-Prefer simple and understandable data structures.
-
-For example, avoid transforming the same API response through several unnecessary models before it reaches the matching logic.
-
----
-
-## 4. Preserve Existing Functionality and Results
-
-This requirement is critical.
-
-**The refactoring must NOT break the current working project or change the expected final results.**
-
-Before modifying anything:
-
-1. Inspect the entire existing implementation.
-2. Understand the current execution flow.
-3. Run the existing test suite.
-4. Record the current output structure and matching behavior.
-5. Identify the essential functionality that must be preserved.
-
-The refactored implementation must preserve:
-
-- Node4 authenticated proxy support.
-- Open Library Search API integration.
-- Search query construction.
-- Pagination behavior.
-- Correct offset calculation using the actual number of returned documents.
-- Reading `numFound`, `numFoundExact`, `start`, and `docs`.
-- Configurable page size and `max_pages`.
-- Work ID deduplication.
-- Title and author matching.
-- Existing matching weights and thresholds.
-- Ambiguity detection.
-- Fallback search queries.
-- Work details retrieval.
-- Edition pagination and selection.
-- Final metadata mapping.
-- Error handling and incomplete-search detection.
-- Resume functionality.
-- Existing final output fields and their meanings.
-
-Do not silently remove functionality just because its implementation is complicated.
-
-If you believe something is unnecessary, verify that removing it will not change the final results or required behavior.
-
----
-
-## 5. Simplify Data Storage
-
-The final results are what matter.
-
-I do NOT need to store the original Excel row data or preserve unnecessary copies of input records.
-
-The application should read the input, process it, and produce the final results.
-
-Simplify persistence as follows:
-
-- Store the final processed results.
-- Store only the minimum checkpoint information required for recovery.
-- Keep the book identifier and processing status where needed.
-- Avoid saving entire input rows.
-- Avoid duplicating the same information across multiple files.
-- Avoid storing raw API responses unless they are genuinely required for recovery or correctness.
-
-The checkpoint should be simple and understandable.
-
-For example, it should be possible to identify:
-- Which books have been processed.
-- Which books are still pending.
-- Which searches are incomplete.
-- Which final results have already been saved.
-
-Do not introduce a complicated storage architecture.
-
-### Data-loss protection
-
-Save results progressively so that an interruption does not destroy already completed work.
-
-Do not mark a book as completed before its final result has been successfully persisted.
-
-The final output must remain consistent with the current implementation.
-
----
-
-## 6. Detailed Logging and Execution Tracing
-
-Logging is extremely important.
-
-I want to understand exactly what the program is doing by reading the terminal logs.
-
-The logs must provide a clear execution trace without requiring me to inspect the debugger.
-
-Use Python's standard `logging` module.
-
-Every important operation should produce a meaningful log message.
-
-### A. Application startup
+- Extract ONLY the book name/title.
+- Ignore all other input fields.
+- Use the extracted title as the search query.
 
 Example:
 
-```text
-[INFO] Starting OpenLibrary Scraper
-[INFO] Loading configuration
-[INFO] Node4 proxy configuration loaded
-[INFO] Input file: data/input/books.xlsx
-[INFO] Page size: 100
-[INFO] Maximum pages: 10
-[INFO] Resume enabled: True
+Input:
+`harry potter`
+
+Search URL:
+`https://openlibrary.org/search?q=harry+potter`
+
+Repeat this process for every title in the input file.
+
+## 3. HTML Search Requests
+
+Use HTML requests instead of the previous JSON Search API.
+
+Reference request:
+
+```bash
+curl --url 'https://openlibrary.org/search?q=harry+potter' \
+-H 'accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7' \
+-H 'accept-language: en-US,en;q=0.9,ar-EG;q=0.8,ar;q=0.7' \
+-H 'user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36'
 ```
 
-Never print proxy passwords or credentials.
+Requirements:
 
-### B. Input processing
+- Use the existing HTTP session.
+- Use appropriate request headers based on the provided cURL.
+- The response is HTML, not JSON.
+- Parse the HTML using an appropriate HTML parser.
+- Inspect the actual OpenLibrary HTML structure before implementing selectors.
+- Do not assume selectors without checking the real HTML.
+- Do not use the previous JSON Search API.
 
-```text
-[INFO] Reading input workbook
-[INFO] Total valid records: 20
-[INFO] Invalid records: 2
-[INFO] Starting book 1/20
-[INFO] Book title: The Hobbit
-[INFO] Author: J.R.R. Tolkien
+## 4. Search Results Count and Pagination
+
+For each input title:
+
+1. Send the initial HTML search request.
+2. Extract the total number of search results for that title.
+3. Calculate the required number of pages.
+4. Retrieve all required HTML pages.
+5. Extract every book from every page.
+
+Each search page contains 20 books.
+
+Use:
+
+`total_pages = ceil(total_results / 20)`
+
+Example:
+
+Input title: `harry potter`
+
+Total results: 200
+
+Page size: 20
+
+Required pages: 10
+
+The scraper must retrieve all 200 results across the 10 pages.
+
+Important pagination requirements:
+
+- Identify the actual pagination parameter used by OpenLibrary.
+- Make sure each request retrieves a different page.
+- Avoid requesting the first page more than once unnecessarily.
+- Do not stop after retrieving the first 20 results.
+- Handle the last page correctly when fewer than 20 results remain.
+- Handle cases where there are zero search results.
+
+The total result count must come from the HTML search page, not from counting the elements on the first page.
+
+## 5. Required Data Extraction
+
+For EVERY book appearing in the search results, extract ONLY the following seven fields:
+
+1. Title
+2. Series
+3. Book Number
+4. Author
+5. Rating
+6. Number of Ratings
+7. Want to Read
+
+Example:
+
+```json
+{
+    "title": "Harry Potter and the Sorcerer's Stone",
+    "series": "Harry Potter",
+    "book_number": "Book 1",
+    "author": "J. K. Rowling",
+    "rating": 4.2,
+    "number_of_ratings": 1090,
+    "want_to_read": 21438
+}
 ```
 
-### C. API requests
+### Extraction Rules
 
-For every request, show:
+- Extract all seven fields directly from the HTML search result elements.
+- Each book's information must come from its own corresponding search result.
+- Do NOT open individual book pages.
+- Do NOT retrieve information from Edition or Work pages.
+- Do NOT use the previous individual-book extraction workflow.
+- Do NOT extract additional fields such as publication date, publisher, language, number of pages, subjects, description, Edition URL, or Work URL.
+- If a field is unavailable in the HTML search result, return `null`.
+- Never invent or infer missing values.
+- Preserve numeric values as numbers, not strings, where applicable.
+- Handle missing or incomplete HTML elements safely.
 
-```text
-[INFO] Sending Search API request
-[INFO] Query: title:"The Hobbit" AND author:"J.R.R. Tolkien"
-[INFO] Offset: 0
-[INFO] Limit: 100
-[INFO] Request attempt: 1/3
+The seven requested fields are the complete and exclusive data extraction scope.
+
+## 6. Output JSON Structure
+
+The final output must contain the search results grouped by their original input title.
+
+Example:
+
+```json
+{
+    "harry potter": {
+        "total_results": 200,
+        "results": [
+            {
+                "title": "Harry Potter and the Sorcerer's Stone",
+                "series": "Harry Potter",
+                "book_number": "Book 1",
+                "author": "J. K. Rowling",
+                "rating": 4.2,
+                "number_of_ratings": 1090,
+                "want_to_read": 21438
+            },
+            {
+                "title": "Harry Potter and the Chamber of Secrets",
+                "series": "Harry Potter",
+                "book_number": "Book 2",
+                "author": "J. K. Rowling",
+                "rating": 4.3,
+                "number_of_ratings": 950,
+                "want_to_read": 18500
+            }
+        ]
+    }
+}
 ```
 
-After receiving the response:
-
-```text
-[INFO] Search API response received
-[INFO] HTTP Status: 200
-[INFO] numFound: 250
-[INFO] start: 0
-[INFO] Documents returned: 100
-[INFO] Next offset: 100
-```
+This is an illustrative example, not actual search data.
 
-### D. Pagination
+Requirements:
 
-Clearly show:
+- Include every retrieved book in the results array.
+- Include the total search result count for each input title.
+- Preserve the original input title as the JSON key.
+- Save the final results in a JSON file.
+- Reuse the existing output-saving mechanism wherever possible.
+- Do not introduce unnecessary output files.
 
-- Current page.
-- Current offset.
-- Expected total.
-- Documents returned.
-- Unique Work IDs.
-- Next offset.
-- Why pagination continues or stops.
-- Whether the search is complete or incomplete.
+## 7. Proxy Configuration
 
-### E. Matching
+Using the proxy is mandatory.
 
-For every important candidate, log:
+Reuse the existing proxy configuration and implementation.
 
-- Work ID.
-- Work title.
-- Title score.
-- Author score.
-- Publisher score.
-- Year score.
-- Language score.
-- Final weighted score.
-- Matching status.
+Requirements:
 
-Then log the selected Work and explain why it was selected or rejected.
+- Every HTTP request must go through the configured proxy.
+- This includes the initial search request and every pagination request.
+- Do not send direct requests to OpenLibrary.
+- Reuse the existing session and proxy utilities.
+- Handle proxy connection failures properly.
 
-### F. Metadata retrieval
+Do not implement a second proxy system if the existing one already handles this.
 
-Show:
-- Selected Work ID.
-- Work details request.
-- Edition pages requested.
-- Number of Editions received.
-- Edition matching scores.
-- Selected Edition ID.
-- Missing metadata fields.
-- Final metadata status.
+## 8. Rate Limiting and Request Efficiency
 
-### G. Saving results
+The scraper must respect OpenLibrary rate limits.
 
-Show:
-- Result being saved.
-- Checkpoint updated.
-- Current progress.
-- Output files generated.
-- Final success or failure.
+Requirements:
 
-### Logging requirements
+- Avoid sending requests too frequently.
+- Reuse the existing rate-limiting implementation if available.
+- Apply appropriate delays between requests.
+- Avoid unnecessary duplicate requests.
+- Reuse the same HTTP session.
+- Do not fetch pages that are not required.
+- Keep processing sequentially unless the existing implementation already provides a safe and appropriate alternative.
 
-- Use consistent log levels: DEBUG, INFO, WARNING, ERROR.
-- Use clear and descriptive messages.
-- Include the book ID or index in relevant messages.
-- Include the page number and offset for pagination.
-- Include exception details when errors occur.
-- Avoid vague messages such as "Processing..." or "Something went wrong".
-- Do not log the same event repeatedly without a reason.
+Efficiency is important, especially when processing titles with hundreds or thousands of search results.
 
-The log should allow me to trace the complete lifecycle of a single book from input to final output.
+## 9. Error Handling and Reliability
 
----
+Preserve and reuse the existing error-handling approach wherever possible.
 
-## 7. Sequential and Logical Function Organization
+Handle:
 
-Function organization is another critical requirement.
+- HTTP 429 responses.
+- HTTP 5xx responses.
+- Connection errors.
+- Request timeouts.
+- Proxy failures.
+- Unexpected HTTP status codes.
+- Invalid HTML responses.
+- HTML parsing errors.
+- Missing search result elements.
+- Missing individual book fields.
+- Pagination failures.
 
-I want functions to appear in the same order that they are logically executed.
+Requirements:
 
-For example, in `requests_apis/requests_handler.py`:
+- Use reasonable retry attempts.
+- Apply backoff when appropriate.
+- Avoid infinite retry loops.
+- A failure with one input title must not stop processing the remaining titles.
+- Log meaningful errors using the existing logging approach.
+- Preserve successfully collected results when an individual request fails.
 
-1. Build request parameters.
-2. Send the request.
-3. Handle the response.
-4. Retrieve all pages.
-5. Retrieve Work details.
-6. Retrieve Editions.
+## 10. Code Structure and Quality
 
-In `processing/data_processor.py`:
+This is a strict requirement.
 
-1. Read input.
-2. Normalize data.
-3. Build search queries.
-4. Process Search results.
-5. Calculate matching scores.
-6. Select the best Work.
-7. Retrieve metadata.
-8. Build final results.
-9. Run the complete processing workflow.
+I want a clean and simple implementation without unnecessary complexity.
 
-This is an illustrative order. Use the actual dependencies to determine the final order.
+- Do NOT change the existing project file structure.
+- Keep the implementation within 3-4 files maximum.
+- Prefer modifying existing files instead of creating new ones.
+- Minimize the number of functions.
+- Do not create separate functions for trivial operations that can naturally remain inside their parent function.
+- Avoid unnecessary classes and abstractions.
+- Do not create functions just to wrap one simple operation.
+- Reuse existing utilities and configurations.
+- Avoid duplicate code.
+- Keep functions readable and focused.
+- Do not combine unrelated responsibilities into one function simply to reduce function count.
 
-Do not place related functions randomly throughout the file.
+The goal is to achieve clean, maintainable, efficient code using the fewest reasonable files and functions.
 
-A function should appear close to the functions it calls or supports.
+Do not sacrifice code quality or efficiency just to minimize the number of lines.
 
-The reader should be able to follow the file from top to bottom and understand the workflow naturally.
+## 11. Preserve Existing Project Functionality
 
----
+Before implementation:
 
-## 8. Simple and Direct Communication Between Files
+1. Inspect the repository.
+2. Understand the current file structure.
+3. Understand how input files are read.
+4. Understand how requests and proxies are managed.
+5. Understand existing rate limiting and retry mechanisms.
+6. Understand the current execution flow and JSON output mechanism.
 
-The relationship between files must be extremely clear.
+Then implement only the changes required for the new HTML scraping approach.
 
-Avoid complicated chains of function calls.
+Do NOT:
 
-Prefer a simple communication structure:
+- Rewrite the entire project.
+- Change unrelated functionality.
+- Introduce new dependencies without a real need.
+- Add unnecessary configuration files.
+- Add unnecessary helper modules.
+- Reintroduce the previous JSON API workflow.
 
-```text
-main.py
-   |
-   v
-config/settings.py
-   |
-   v
-processing/data_processor.py
-   |
-   +------> requests_apis/requests_handler.py
-   |
-   +------> processing/storage.py
-```
+## 12. Git Requirements
 
-The actual implementation may use a slightly different structure if necessary.
+Use the existing Git repository.
 
-However:
+- Create a new branch for this implementation.
+- Do not work directly on the main branch.
+- Implement the new approach on the new branch.
+- Preserve existing repository history and files.
+- Do not commit or push unless explicitly requested.
 
-- Avoid unnecessary intermediate functions.
-- Avoid passing the same data through multiple layers.
-- Avoid unnecessary object creation.
-- Use clear function parameters and return values.
-- Each file should have a clearly defined responsibility.
+## 13. Final Verification
 
-I want to know exactly which function sends data to another function and what that data contains.
+Before finishing, verify the following:
 
----
+1. Only the book title is extracted from the input file.
+2. Every input title is searched through the HTML search page.
+3. The previous JSON Search API is no longer used.
+4. Total search results are extracted correctly.
+5. Pagination retrieves all required pages.
+6. Each page contains and processes its corresponding search results.
+7. All seven requested fields are extracted directly from HTML.
+8. No individual book pages are requested.
+9. Missing fields are represented as null.
+10. Numeric values are stored as numbers.
+11. Every request uses the configured proxy.
+12. Rate limiting and retry mechanisms work correctly.
+13. Errors in one title do not stop the entire process.
+14. The final JSON structure matches the required format.
+15. The existing project structure remains unchanged.
+16. The implementation uses no more than 3-4 files.
 
-## 9. Code Readability Standards
+## Final Instructions
 
-Write the code as if you are teaching a junior engineer.
+Start by inspecting the existing project. Do not start coding immediately.
 
-Follow these standards:
+Understand the existing implementation and reuse as much of it as possible.
 
-1. Use descriptive variable and function names.
-2. Prefer straightforward logic over clever one-line expressions.
-3. Avoid deeply nested conditions.
-4. Avoid unnecessary list comprehensions when a normal loop is easier to understand.
-5. Keep functions reasonably short, but do not split them artificially.
-6. Add comments where the reasoning is not obvious.
-7. Explain important decisions in comments, not every obvious line.
-8. Avoid excessive type abstractions.
-9. Use standard Python libraries whenever possible.
-10. Avoid adding dependencies without a real need.
-11. Keep error handling explicit and understandable.
-12. Avoid unnecessary global variables.
+Implement the new HTML-based search results scraper with minimal changes.
 
-The code must be easy to read, not merely short.
+The final result should be simple, readable, efficient, reliable, and consistent with the existing project's architecture.
 
----
-
-## 10. Refactoring and Validation Process
-
-Do not rewrite the entire project blindly.
-
-Follow this sequence:
-
-### Phase 1: Understand
-
-- Inspect every production file.
-- Identify the actual execution flow.
-- Identify unnecessary files, functions, classes, and abstractions.
-- Identify the essential behavior that must remain unchanged.
-- Run the existing tests and record the baseline.
-
-### Phase 2: Design the simpler architecture
-
-- Define the final 4–5 file structure.
-- Decide which functions belong in each file.
-- Define the communication between files.
-- Identify which data needs to be stored.
-- Keep the architecture straightforward.
-
-### Phase 3: Refactor
-
-- Refactor the existing implementation.
-- Remove unnecessary modules and code.
-- Combine trivial functions.
-- Simplify the data flow.
-- Simplify checkpoint and storage logic.
-- Implement detailed logging.
-- Preserve all required functionality.
-
-Do not leave old and new implementations running in parallel.
-
-Remove obsolete production files after verifying that nothing imports or depends on them.
-
-### Phase 4: Test
-
-Run the complete existing test suite.
-
-Update tests only when necessary to reflect the simplified internal structure, without weakening their assertions about required behavior.
-
-Verify:
-
-- Search API requests work with the Node4 proxy.
-- Pagination works correctly.
-- Offsets are correct.
-- Duplicate Work IDs are handled.
-- Matching scores are unchanged.
-- Work and Edition retrieval work.
-- Final output fields and formats are preserved.
-- Resume works after interruption.
-- Partial and failed searches are correctly reported.
-- Logging provides a complete execution trace.
-
-Compare the old and new implementations using the same controlled input and mocked API responses.
-
-The final results must match in content, field meanings, and matching decisions.
-
-Do not claim live API or proxy validation unless it was actually performed.
-
-### Phase 5: Cleanup
-
-- Remove unused production files.
-- Remove unused functions and dependencies.
-- Update imports.
-- Update README instructions.
-- Verify the final file tree.
-- Run tests again after cleanup.
-
----
-
-## 11. Final Deliverables
-
-After completing the refactoring, provide:
-
-### A. Final project tree
-
-Show the complete updated file structure.
-
-### B. Refactoring summary
-
-Explain:
-- Which files were removed.
-- Which files were combined.
-- Which functions were removed or merged.
-- Which abstractions were eliminated.
-- How the data flow became simpler.
-
-### C. Final execution flow
-
-Provide a simple Mermaid diagram showing the actual execution sequence.
-
-### D. Function inventory
-
-List all remaining production functions, their file locations, and their responsibilities.
-
-### E. Logging example
-
-Show a realistic example of the new terminal logs for processing one book, from reading the input to saving the final result.
-
-### F. Test results
-
-Show the actual test results and explain any tests that were changed.
-
-### G. Remaining improvements
-
-List any genuinely useful improvements that were not implemented.
-
-Do not suggest complexity for the sake of making the project look more professional.
-
----
-
-## 12. Non-Negotiable Rules
-
-1. Maximum 4–5 production Python files.
-2. Preserve the existing final output and matching behavior.
-3. Do not remove essential functionality.
-4. No unnecessary classes, layers, or abstractions.
-5. No artificial splitting into tiny functions.
-6. No unnecessary storage of input row data.
-7. Keep final results and recovery information safe.
-8. Detailed and traceable logging is mandatory.
-9. Organize functions in a logical execution order.
-10. Keep communication between files direct.
-11. Do not add unnecessary dependencies.
-12. Do not change proxy credentials or expose secrets.
-13. Do not claim tests passed unless they were executed.
-14. Do not leave obsolete code or duplicate implementations behind.
-15. Do not stop after proposing a plan. Actually implement, test, and validate the refactoring.
-
-**Final principle:**
-
-I want a simple project that does the same job, produces the same results, and is easy to understand.
-
-A junior engineer should be able to start at `main.py`, follow the execution step by step, understand every important function, and trace every request, response, transformation, and saved result without getting lost in unnecessary architecture.
-
-**Professional code does not mean complicated code. For this project, simplicity and clarity are the primary engineering requirements.**
+**Do not add anything beyond the requirements specified in this task.**

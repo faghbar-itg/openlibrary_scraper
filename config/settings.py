@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import traceback
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ from urllib.parse import quote, urlsplit
 from dotenv import load_dotenv
 
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _int(name: str, default: int, minimum: int = 1) -> int:
@@ -28,11 +29,27 @@ def _int(name: str, default: int, minimum: int = 1) -> int:
     return result
 
 
+def _non_negative_float(name: str, default: float) -> float:
+    value = os.getenv(name, str(default))
+    try:
+        result = float(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"Setting {name} must be a non-negative number; received {value!r}."
+        ) from exc
+    if not math.isfinite(result) or result < 0:
+        raise ValueError(
+            f"Setting {name} must be a finite non-negative number; received {value!r}."
+        )
+    return result
+
+
 @dataclass(frozen=True)
 class Settings:
     project_root: Path
     proxy_url: str
     request_timeout: int
+    request_delay: float
     max_retries: int
     page_size: int
     max_pages: int
@@ -118,13 +135,16 @@ def load_settings() -> Settings:
     return Settings(
         project_root=root,
         proxy_url=proxy_url,
-        request_timeout=_int("REQUEST_TIMEOUT", 30),
-        max_retries=_int("MAX_RETRIES", 3, 0),
-        page_size=_int("PAGE_SIZE", 100),
-        max_pages=_int("MAX_PAGES", 100),
+        request_timeout=_int("REQUEST_TIMEOUT", 60),
+        request_delay=_non_negative_float("REQUEST_DELAY", 30.0),
+        max_retries=_int("MAX_RETRIES", 2, 0),
+        page_size=20,
+        max_pages=_int("MAX_PAGES", 1),
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
         user_agent=os.getenv(
-            "USER_AGENT", "OpenLibrarySearchScraper/0.1 (contact: configure USER_AGENT)"
+            "USER_AGENT",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
         ),
         input_file=input_file,
         output_dir=output_dir,

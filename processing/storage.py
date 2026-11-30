@@ -9,7 +9,7 @@ from typing import Any
 LOGGER = logging.getLogger(__name__)
 
 
-def save_final_books(output_dir: Path, final_books: list[dict[str, Any]]) -> Path:
+def save_final_books(output_dir: Path, final_books: dict[str, Any]) -> Path:
     """Atomically save the only persistent scraper result."""
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "final_books.json"

@@ -1,155 +1,35 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 import random
 import re
 import time
 import traceback
-from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import requests
 
-SEARCH_FIELDS = "key,title,author_name,publisher,publish_year,language,subject"
 
-
-def build_search_queries(title: str, author: str) -> tuple[str, ...]:
-    def quote(value: str) -> str:
-        return value.replace("\\", "\\\\").replace('"', '\\"').strip()
-
-    title = quote(title)
-    if not title:
-        raise ValueError(f"The title parameter must not be empty; received {title!r}.")
-    author = quote(author)
-    primary = f'title:"{title}" AND author:"{author}"' if author else f'title:"{title}"'
-    fallback = f'title:"{title}"'
-    return (primary,) if primary == fallback else (primary, fallback)
-
-
-def prepare_search_params(query: str, limit: int, offset: int) -> dict[str, Any]:
-    if not isinstance(query, str) or not query.strip():
-        raise ValueError(f"Search query parameter must be a non-empty string; received {query!r}.")
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
-        raise ValueError(
-            f"Search limit parameter must be a positive integer; received {limit!r}."
-        )
-    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-        raise ValueError(
-            f"Search offset parameter must be a non-negative integer; received {offset!r}."
-        )
-
-    return {
-        "q": query,
-        "fields": SEARCH_FIELDS,
-        "limit": limit,
-        "offset": offset,
-    }
-
-
-_WORK_KEY = re.compile(r"^/works/(OL\d+W)$")
-
-
-@dataclass(frozen=True)
-class Work:
-    work_id: str | None
-    work_url: str | None
-    title: str
-    authors: tuple[str, ...]
-    publishers: tuple[str, ...]
-    publication_years: tuple[int, ...]
-    languages: tuple[str, ...]
-    subjects: tuple[str, ...]
-    raw: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class SearchPage:
-    num_found: int | None
-    num_found_exact: bool | None
-    start: int | None
-    docs: tuple[Work, ...]
-    raw: dict[str, Any]
-
-
-def normalized_values(values: object) -> tuple[str, ...]:
-    if isinstance(values, str):
-        return (values,) if values else ()
-    if isinstance(values, Iterable):
-        return tuple(
-            str(value)
-            for value in values
-            if value is not None and str(value).strip()
-        )
-    return ()
-
-
-def _years(values: object) -> tuple[int, ...]:
-    results: set[int] = set()
-    for value in normalized_values(values):
-        try:
-            year = int(value)
-        except Exception as exc:
-            traceback.print_exc()
-            continue
-        if 0 < year <= 9999:
-            results.add(year)
-    return tuple(sorted(results))
-
-
-def parse_work(payload: object) -> Work:
-    if not isinstance(payload, dict):
-        raise Exception(
-            "Open Library Work payload must be a dictionary; "
-            f"received payload={payload!r}."
-        )
-    key = payload.get("key")
-    match = _WORK_KEY.fullmatch(key) if isinstance(key, str) else None
-    work_id = match.group(1) if match else None
-    return Work(
-        work_id=work_id,
-        work_url=f"https://openlibrary.org/works/{work_id}" if work_id else None,
-        title=next(iter(normalized_values(payload.get("title"))), ""),
-        authors=normalized_values(payload.get("author_name")),
-        publishers=normalized_values(payload.get("publisher")),
-        publication_years=_years(payload.get("publish_year")),
-        languages=normalized_values(payload.get("language")),
-        subjects=normalized_values(payload.get("subject")),
-        raw=payload,
-    )
-
-
-def parse_search_page(payload: object) -> SearchPage:
-    if not isinstance(payload, dict):
-        raise Exception(
-            f"Open Library Search payload must be a dictionary; received payload={payload!r}."
-        )
-    docs = payload.get("docs")
-    if not isinstance(docs, list):
-        raise Exception(
-            "Open Library Search response docs parameter must be a list; "
-            f"received docs={docs!r}."
-        )
-
-    num_found_value = payload.get("numFound", payload.get("num_found"))
-    try:
-        num_found = int(num_found_value) if num_found_value is not None else None
-    except Exception as exc:
-        traceback.print_exc()
-        num_found = None
-    exact_value = payload.get("numFoundExact")
-    num_found_exact = exact_value if isinstance(exact_value, bool) else None
-    start_value = payload.get("start")
-    try:
-        start = int(start_value) if start_value is not None else None
-    except Exception as exc:
-        traceback.print_exc()
-        start = None
-    works = tuple(parse_work(doc) for doc in docs)
-    return SearchPage(num_found, num_found_exact, start, works, payload)
+LOGGER = logging.getLogger(__name__)
+SEARCH_PATH = "/search"
+PAGE_SIZE = 20
+MAX_SEARCH_PAGES = 1
+PROXY_TEST_URL = "https://httpbin.org/ip"
+RESULT_FIELDS = (
+    "title",
+    "series",
+    "book_number",
+    "author",
+    "rating",
+    "number_of_ratings",
+    "want_to_read",
+)
 
 
 def retry_after_seconds(value: str | None) -> float | None:
@@ -157,15 +37,13 @@ def retry_after_seconds(value: str | None) -> float | None:
         return None
     try:
         return max(0.0, float(value))
-    except Exception as exc:
-        traceback.print_exc()
+    except ValueError:
         try:
             date = parsedate_to_datetime(value)
             if date.tzinfo is None:
                 date = date.replace(tzinfo=timezone.utc)
             return max(0.0, (date - datetime.now(timezone.utc)).total_seconds())
-        except Exception as exc:
-            traceback.print_exc()
+        except (TypeError, ValueError, OverflowError):
             return None
 
 
@@ -176,31 +54,124 @@ def backoff_seconds(attempt: int, retry_after: str | None = None) -> float:
     return min(60.0, (2**attempt) + random.uniform(0, 0.5))
 
 
-LOGGER = logging.getLogger(__name__)
-WORK_ID = re.compile(r"^OL\d+W$")
-SEARCH_PATH = "/search.json"
-DETAIL_HEADERS = {
-    "User-Agent": "PostmanRuntime/2.12.2",
-    "Accept": "*/*",
-    "Accept-Encoding": "gzip, deflate, br",
-    "Connection": "keep-alive",
-}
+@dataclass(frozen=True)
+class SearchPage:
+    total_results: int
+    books: tuple[dict[str, Any], ...]
 
 
-def work_details_url(
-    work_id: str, api_base_url: str = "https://openlibrary.org"
-) -> str:
-    if not WORK_ID.fullmatch(work_id):
-        raise ValueError(f"Invalid work_id parameter: {work_id!r}.")
-    return f"{api_base_url.rstrip('/')}/works/{work_id}.json"
+class SearchResultsParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.books: list[dict[str, Any]] = []
+        self.total_results: int | None = None
+        self.search_page = False
+        self.no_results = False
+        self._stack: list[tuple[str, set[str]]] = []
+        self._captures: list[dict[str, Any]] = []
+        self._book: dict[str, Any] | None = None
+        self._book_depth: int | None = None
+        self._authors: list[str] = []
 
+    def _capture(self, field: str, tag: str) -> None:
+        self._captures.append(
+            {"field": field, "tag": tag, "depth": len(self._stack), "text": []}
+        )
 
-def editions_url(
-    work_id: str, api_base_url: str = "https://openlibrary.org"
-) -> str:
-    if not WORK_ID.fullmatch(work_id):
-        raise ValueError(f"Invalid work_id parameter: {work_id!r}.")
-    return f"{api_base_url.rstrip('/')}/works/{work_id}/editions.json"
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        classes = set((attributes.get("class") or "").split())
+        self._stack.append((tag, classes))
+        depth = len(self._stack)
+        itemprop = set((attributes.get("itemprop") or "").split())
+
+        if tag == "body" and "search-page" in classes:
+            self.search_page = True
+        if "search-no-direct-match__message" in classes:
+            self.no_results = True
+        if self._book is None and tag in {"div", "span"} and classes & {
+            "search-results-stats",
+            "search-results-section-label__count",
+        }:
+            self._capture("total_results", tag)
+
+        if tag == "li" and {"searchResultItem", "sri--w-main"} <= classes:
+            self._book = dict.fromkeys(RESULT_FIELDS)
+            self._book_depth = depth
+            self._authors = []
+        elif self._book is not None:
+            parent_classes = self._stack[-2][1] if len(self._stack) > 1 else set()
+            if tag == "h3" and "booktitle" in classes:
+                self._capture("title", tag)
+            elif tag == "a" and "bookseries" in parent_classes and "name" in itemprop:
+                self._capture("series", tag)
+            elif tag == "span" and "bookseries__position" in classes:
+                self._capture("book_number", tag)
+            elif tag == "a" and any("bookauthor" in item for _, item in self._stack[:-1]):
+                self._capture("author", tag)
+            elif tag == "span" and "ratingsByline" in classes:
+                self._capture("want_to_read", tag)
+
+            if tag == "meta" and "aggregateRating" not in itemprop:
+                content = attributes.get("content")
+                if content:
+                    try:
+                        if "ratingValue" in itemprop:
+                            self._book["rating"] = float(content)
+                        elif "ratingCount" in itemprop:
+                            self._book["number_of_ratings"] = int(content.replace(",", ""))
+                    except ValueError:
+                        LOGGER.debug("Ignoring invalid OpenLibrary rating value %r.", content)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_data(self, data: str) -> None:
+        for capture in self._captures:
+            capture["text"].append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        while self._stack:
+            depth = len(self._stack)
+            open_tag, _ = self._stack.pop()
+            remaining: list[dict[str, Any]] = []
+            for capture in self._captures:
+                if capture["tag"] == open_tag and capture["depth"] == depth:
+                    text = re.sub(r"\s+", " ", "".join(capture["text"])).strip()
+                    field = capture["field"]
+                    if field == "total_results":
+                        match = re.search(
+                            r"\bof\s+(?:over\s+)?([\d,]+)\s+results?\b",
+                            text,
+                            flags=re.IGNORECASE,
+                        )
+                        if match:
+                            self.total_results = int(match.group(1).replace(",", ""))
+                    elif self._book is not None:
+                        if field == "author":
+                            if text and text not in self._authors:
+                                self._authors.append(text)
+                        elif field == "want_to_read":
+                            match = re.search(
+                                r"([\d,]+)\s+Want to read\b", text, flags=re.IGNORECASE
+                            )
+                            if match:
+                                self._book[field] = int(match.group(1).replace(",", ""))
+                        elif text:
+                            self._book[field] = text
+                else:
+                    remaining.append(capture)
+            self._captures = remaining
+
+            if self._book is not None and depth == self._book_depth:
+                self._book["author"] = ", ".join(self._authors) or None
+                self.books.append(self._book)
+                self._book = None
+                self._book_depth = None
+                self._authors = []
+            if open_tag == tag:
+                break
 
 
 class OpenLibrarySearchClient:
@@ -212,17 +183,40 @@ class OpenLibrarySearchClient:
         max_retries: int,
         session: requests.Session | None = None,
         api_base_url: str = "https://openlibrary.org",
-        edition_page_size: int = 100,
+        request_delay: float = 30.0,
     ) -> None:
+        if not proxy_url.strip():
+            raise ValueError(
+                "A configured proxy URL is required; direct requests are disabled."
+            )
         self.proxy_map = {"http": proxy_url, "https": proxy_url}
+        proxy_parts = urlsplit(proxy_url)
+        self._proxy_secrets = tuple(
+            secret
+            for value in (proxy_parts.username, proxy_parts.password)
+            if value
+            for secret in (value, unquote(value))
+            if secret
+        )
         self.timeout = timeout
         self.max_retries = max_retries
+        self.request_delay = request_delay
         self.api_base_url = api_base_url.rstrip("/")
-        self.edition_page_size = edition_page_size
         self._owns_session = session is None
         self.session = session if session is not None else requests.Session()
-        self.session.headers.update({"Accept": "application/json", "User-Agent": user_agent})
+        self.session.headers.update(
+            {
+                "Accept": (
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                    "image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,"
+                    "application/signed-exchange;v=b3;q=0.7"
+                ),
+                "Accept-Language": "en-US,en;q=0.9,ar-EG;q=0.8,ar;q=0.7",
+                "User-Agent": user_agent,
+            }
+        )
         self.request_count = 0
+        self._last_request_time: float | None = None
         self.proxy_stats = {
             "provider_batches": 0,
             "provider_http_requests": 0,
@@ -239,478 +233,386 @@ class OpenLibrarySearchClient:
         if self._owns_session:
             self.session.close()
 
-    def search_page(self, query: str, limit: int, offset: int) -> SearchPage:
-        request_context = (
-            f"query={query!r}, limit={limit!r}, offset={offset!r}, timeout={self.timeout}"
+    def _redact(self, value: str) -> str:
+        for secret in sorted(set(self._proxy_secrets), key=len, reverse=True):
+            value = value.replace(secret, "[REDACTED]")
+        return value
+
+    def _safe_url(self, url: str) -> str:
+        try:
+            parts = urlsplit(url)
+            host = parts.hostname or ""
+            if ":" in host:
+                host = f"[{host}]"
+            if parts.port is not None:
+                host = f"{host}:{parts.port}"
+            return self._redact(
+                urlunsplit((parts.scheme, host, parts.path, parts.query, ""))
+            )
+        except ValueError:
+            return "[invalid URL]"
+
+    @staticmethod
+    def _request_failure(exc: requests.RequestException) -> tuple[str, str]:
+        if isinstance(exc, requests.exceptions.ProxyError):
+            return "[PROXY] Connection failed.", "proxy connection failure"
+        if isinstance(exc, requests.exceptions.ConnectTimeout):
+            return "[PROXY] Connection timed out.", "proxy connection timed out"
+        if isinstance(exc, requests.exceptions.ReadTimeout):
+            return "[PROXY] Request timed out.", "response read timed out"
+        if isinstance(exc, requests.exceptions.Timeout):
+            return "[PROXY] Request timed out.", "request timed out"
+        if isinstance(exc, requests.exceptions.ConnectionError):
+            return "[PROXY] Connection failed.", "network connection failure"
+        return "[PROXY] Request failed.", "request transport failure"
+
+    def _log_response(
+        self,
+        response: requests.Response,
+        started_at: float,
+        label: str,
+    ) -> None:
+        try:
+            content_length = len(response.content)
+        except requests.RequestException:
+            content_length = "unavailable"
+        LOGGER.info(
+            "[PROXY] Response received for %s: status=%s final_url=%s "
+            "redirected=%s content_type=%r content_length=%s duration=%.3fs.",
+            label,
+            response.status_code,
+            self._safe_url(response.url),
+            bool(response.history),
+            response.headers.get("Content-Type"),
+            content_length,
+            time.perf_counter() - started_at,
         )
-        for attempt in range(self.max_retries + 1):
-            self.request_count += 1
+
+    @staticmethod
+    def _response_ips(response: requests.Response) -> str | None:
+        try:
+            origin = response.json().get("origin")
+        except (ValueError, AttributeError):
+            return None
+        if not isinstance(origin, str):
+            return None
+        addresses: list[str] = []
+        for value in origin.split(","):
             try:
-                LOGGER.info(
-                    "Sending Search API request: query=%r offset=%s limit=%s attempt=%s/%s.",
-                    query,
-                    offset,
-                    limit,
-                    attempt + 1,
-                    self.max_retries + 1,
+                addresses.append(str(ipaddress.ip_address(value.strip())))
+            except ValueError:
+                return None
+        return ", ".join(addresses) if addresses else None
+
+    def test_proxy_connectivity(self) -> bool:
+        LOGGER.info(
+            "[PROXY] Proxy connectivity test started using the scraper's shared "
+            "Session and configured HTTP/HTTPS proxy mappings."
+        )
+        started_at = time.perf_counter()
+        try:
+            response = self.session.get(
+                PROXY_TEST_URL,
+                proxies=self.proxy_map,
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            message, _ = self._request_failure(exc)
+            LOGGER.error("%s Proxy connectivity test failed.", message)
+            self.proxy_stats["failed"] += 1
+            return False
+
+        self._log_response(response, started_at, "proxy connectivity test")
+        if response.status_code != 200:
+            if response.status_code == 407:
+                LOGGER.error("[PROXY] Proxy authentication failed (HTTP 407).")
+            else:
+                LOGGER.error(
+                    "[PROXY] Connectivity test failed with HTTP %s.",
+                    response.status_code,
                 )
-                response = self.session.get(
-                    f"{self.api_base_url}{SEARCH_PATH}",
-                    params=prepare_search_params(query, limit, offset),
-                    proxies=self.proxy_map,
-                    timeout=self.timeout,
+            self.proxy_stats["failed"] += 1
+            response.close()
+            return False
+
+        exit_ip = self._response_ips(response)
+        if exit_ip:
+            LOGGER.info(
+                "[PROXY] Proxy connectivity successful; public exit IP: %s.",
+                exit_ip,
+            )
+        else:
+            LOGGER.info(
+                "[PROXY] Proxy connectivity successful; endpoint did not return "
+                "a valid public exit IP."
+            )
+        self.proxy_stats["validated"] += 1
+        response.close()
+        return True
+
+    def search_page(self, query: str, page: int) -> SearchPage:
+        if not query.strip():
+            raise ValueError("Search title must not be empty.")
+        if isinstance(page, bool) or page < 1:
+            raise ValueError(f"Search page must be a positive integer; received {page!r}.")
+
+        params = {"q": query}
+        if page > 1:
+            params["page"] = page
+        url = f"{self.api_base_url}{SEARCH_PATH}"
+
+        for attempt in range(self.max_retries + 1):
+            if self._last_request_time is not None:
+                delay = self.request_delay - (
+                    time.monotonic() - self._last_request_time
                 )
-                LOGGER.info("Search API response received: HTTP %s.", response.status_code)
-                if response.status_code == 407:
-                    self.proxy_stats["failed"] += 1
-                    raise Exception(
-                        "Node4 proxy authentication failed (HTTP 407); "
-                        "check NODE4_USERNAME and NODE4_PASSWORD; "
-                        f"request parameters: {request_context}."
-                    )
-                if response.status_code == 429 or response.status_code >= 500:
-                    if attempt >= self.max_retries:
-                        raise Exception(
-                            f"Open Library returned retryable HTTP {response.status_code} "
-                            f"after {attempt + 1} attempts."
-                        )
-                    delay = backoff_seconds(attempt, response.headers.get("Retry-After"))
-                    LOGGER.warning(
-                        "Search API returned retryable HTTP %s; retrying in %.1f seconds.",
-                        response.status_code,
+                if delay > 0:
+                    LOGGER.info(
+                        "Waiting %.1f seconds before the next OpenLibrary request.",
                         delay,
                     )
                     time.sleep(delay)
-                    continue
-                if response.status_code >= 400:
-                    raise Exception(
-                        f"Open Library returned non-retryable HTTP {response.status_code}."
-                    )
-                try:
-                    payload: Any = response.json()
-                except Exception as exc:
-                    traceback.print_exc()
-                    raise Exception("Open Library returned invalid JSON.") from exc
-                page = parse_search_page(payload)
-                LOGGER.info(
-                    "Search page parsed: numFound=%s start=%s documents=%s.",
-                    page.num_found if page.num_found is not None else "unknown",
-                    page.start if page.start is not None else "unknown",
-                    len(page.docs),
-                )
-                return page
-            except Exception as exc:
-                traceback.print_exc()
-                if not isinstance(exc, requests.RequestException):
-                    raise Exception(
-                        f"Search API request failed; parameters: {request_context}; {exc}"
-                    ) from exc
-                self.proxy_stats["failed"] += 1
-                if isinstance(exc, requests.exceptions.ProxyError) and (
-                    getattr(getattr(exc, "response", None), "status_code", None) == 407
-                    or re.search(r"\b407\b", str(exc))
-                ):
-                    raise Exception(
-                        "Node4 proxy authentication failed (HTTP 407); "
-                        "check NODE4_USERNAME and NODE4_PASSWORD."
-                    ) from exc
-                if attempt >= self.max_retries:
-                    if isinstance(exc, requests.exceptions.Timeout):
-                        message = (
-                            f"Node4 proxy request timed out after {attempt + 1} attempts "
-                            f"({self.timeout} seconds per attempt); "
-                            f"query={query!r}, limit={limit}, offset={offset}."
-                        )
-                    elif isinstance(exc, requests.exceptions.ProxyError):
-                        message = (
-                            f"Node4 proxy connection failed after {attempt + 1} attempts; "
-                            f"query={query!r}, limit={limit}, offset={offset}."
-                        )
-                    elif isinstance(exc, requests.exceptions.ConnectionError):
-                        message = (
-                            f"Open Library connection through the Node4 proxy failed "
-                            f"after {attempt + 1} attempts; "
-                            f"query={query!r}, limit={limit}, offset={offset}."
-                        )
-                    else:
-                        message = (
-                            f"Open Library request through the Node4 proxy failed "
-                            f"after {attempt + 1} attempts ({type(exc).__name__}); "
-                            f"query={query!r}, limit={limit}, offset={offset}."
-                        )
-                    raise Exception(
-                        message
-                    ) from exc
-                delay = backoff_seconds(attempt)
-                LOGGER.warning(
-                    "Search request through the Node4 proxy failed; retrying in %.1f seconds.",
-                    delay,
-                )
-                time.sleep(delay)
-        raise Exception(
-            f"Open Library search exhausted its retry budget; parameters: {request_context}."
-        )
-
-    def get_work_details(self, work_id: str) -> Any:
-        return self.get_json(
-            work_details_url(work_id, self.api_base_url),
-            headers=DETAIL_HEADERS,
-        )
-
-    def get_editions_page(self, work_id: str, offset: int) -> Any:
-        return self.get_json(
-            editions_url(work_id, self.api_base_url),
-            params={"limit": self.edition_page_size, "offset": offset},
-            headers=DETAIL_HEADERS,
-        )
-
-    def get_json(
-        self,
-        url: str,
-        params: dict[str, int] | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> Any:
-        request_context = (
-            f"endpoint={urlsplit(url).path}, params={params or {}}, timeout={self.timeout}"
-        )
-        request_name = (
-            "Edition page"
-            if "/editions.json" in url
-            else "Work details"
-            if "/works/" in url and url.endswith(".json")
-            else "Open Library details"
-        )
-        for attempt in range(self.max_retries + 1):
+            self._last_request_time = time.monotonic()
             self.request_count += 1
+            label = f"OpenLibrary search title={self._redact(query)!r} page={page}"
+            started_at = time.perf_counter()
+            http_proxy_enabled = bool(self.proxy_map.get("http"))
+            https_proxy_enabled = bool(self.proxy_map.get("https"))
             try:
                 LOGGER.info(
-                    "Sending %s request: endpoint=%s params=%s attempt=%s/%s.",
-                    request_name,
-                    urlsplit(url).path,
-                    params or {},
+                    "[PROXY] Sending %s to %s (attempt %s/%s); "
+                    "proxy mappings enabled=%s (HTTP=%s, HTTPS=%s). "
+                    "This verifies configuration, not the actual network route.",
+                    label,
+                    self._safe_url(url),
                     attempt + 1,
                     self.max_retries + 1,
+                    http_proxy_enabled and https_proxy_enabled,
+                    http_proxy_enabled,
+                    https_proxy_enabled,
                 )
                 response = self.session.get(
                     url,
                     params=params,
-                    headers=headers,
                     proxies=self.proxy_map,
                     timeout=self.timeout,
                 )
-                LOGGER.info(
-                    "%s response received: HTTP %s.",
-                    request_name,
-                    response.status_code,
-                )
-                if response.status_code == 407:
-                    self.proxy_stats["failed"] += 1
-                    raise Exception(
-                        "Node4 proxy authentication failed (HTTP 407); "
-                        "check NODE4_USERNAME and NODE4_PASSWORD; "
-                        f"request parameters: {request_context}."
-                    )
-                if response.status_code == 429 or response.status_code >= 500:
-                    if attempt >= self.max_retries:
-                        raise Exception(
-                            f"Open Library returned HTTP {response.status_code} "
-                            f"after {attempt + 1} attempts for a details request."
-                        )
-                    delay = backoff_seconds(attempt, response.headers.get("Retry-After"))
-                    LOGGER.warning(
-                        "%s returned retryable HTTP %s; retrying in %.1f seconds.",
-                        request_name,
-                        response.status_code,
-                        delay,
-                    )
-                    time.sleep(delay)
-                    continue
-                if response.status_code == 404:
-                    raise Exception(
-                        f"Open Library record was not found: {urlsplit(url).path}"
-                    )
-                if response.status_code >= 400:
-                    raise Exception(
-                        f"Open Library returned non-retryable HTTP {response.status_code} "
-                        f"for a details request."
-                    )
-                try:
-                    payload = response.json()
-                    if isinstance(payload, dict):
-                        LOGGER.debug(
-                            "%s JSON object received with keys: %s.",
-                            request_name,
-                            ", ".join(sorted(payload.keys())),
-                        )
-                    return payload
-                except Exception as exc:
-                    traceback.print_exc()
-                    raise Exception(
-                        "Open Library returned invalid JSON for a details request."
-                    ) from exc
-            except Exception as exc:
-                traceback.print_exc()
-                if not isinstance(exc, requests.RequestException):
-                    raise Exception(
-                        f"{request_name} request failed; parameters: {request_context}; {exc}"
-                    ) from exc
+                self._log_response(response, started_at, label)
+            except requests.RequestException as exc:
                 self.proxy_stats["failed"] += 1
-                if isinstance(exc, requests.exceptions.ProxyError) and (
-                    getattr(getattr(exc, "response", None), "status_code", None) == 407
-                    or re.search(r"\b407\b", str(exc))
-                ):
-                    raise Exception(
-                        "Node4 proxy authentication failed (HTTP 407); "
-                        "check NODE4_USERNAME and NODE4_PASSWORD."
-                    ) from exc
+                category, detail = self._request_failure(exc)
                 if attempt >= self.max_retries:
-                    if isinstance(exc, requests.exceptions.Timeout):
-                        message = (
-                            f"Node4 proxy request timed out after {attempt + 1} attempts "
-                            f"({self.timeout} seconds per attempt); "
-                            f"endpoint={urlsplit(url).path}, params={params or {}}, "
-                            f"timeout={self.timeout}."
-                        )
-                    elif isinstance(exc, requests.exceptions.ProxyError):
-                        message = (
-                            f"Node4 proxy connection failed after {attempt + 1} attempts; "
-                            f"endpoint={urlsplit(url).path}, params={params or {}}, "
-                            f"timeout={self.timeout}."
-                        )
-                    else:
-                        message = (
-                            f"Open Library details request through the Node4 proxy failed "
-                            f"after {attempt + 1} attempts ({type(exc).__name__}); "
-                            f"endpoint={urlsplit(url).path}, params={params or {}}, "
-                            f"timeout={self.timeout}."
-                        )
-                    raise Exception(message) from exc
-                delay = backoff_seconds(attempt)
+                    LOGGER.error(
+                        "%s %s failed for title=%r page=%s after %s attempts.",
+                        category,
+                        detail,
+                        self._redact(query),
+                        page,
+                        attempt + 1,
+                    )
+                    raise RuntimeError(
+                        f"OpenLibrary HTML search failed for "
+                        f"{self._redact(query)!r}, page {page}: "
+                        f"{detail} after {attempt + 1} attempts."
+                    ) from None
+                wait = backoff_seconds(attempt)
                 LOGGER.warning(
-                    "Open Library details request through the Node4 proxy failed; "
-                    "retrying in %.1f seconds.",
-                    delay,
+                    "%s %s for title=%r page=%s; retrying in %.1f seconds.",
+                    category,
+                    detail,
+                    self._redact(query),
+                    page,
+                    wait,
                 )
-                time.sleep(delay)
-        raise Exception(
-            f"Open Library details request exhausted its retry budget; "
-            f"parameters: {request_context}."
+                time.sleep(wait)
+                continue
+
+            if response.status_code == 407:
+                self.proxy_stats["failed"] += 1
+                LOGGER.error("[PROXY] Proxy authentication failed (HTTP 407).")
+                raise RuntimeError(
+                    "Node4 proxy authentication failed (HTTP 407); "
+                    "check NODE4_USERNAME and NODE4_PASSWORD."
+                )
+            if response.status_code == 429 or response.status_code >= 500:
+                category = (
+                    "[OPENLIBRARY] Rate limited (HTTP 429)."
+                    if response.status_code == 429
+                    else f"[OPENLIBRARY] Server-side error (HTTP {response.status_code})."
+                )
+                if attempt >= self.max_retries:
+                    LOGGER.error(
+                        "%s Search failed for title=%r page=%s after %s attempts.",
+                        category,
+                        self._redact(query),
+                        page,
+                        attempt + 1,
+                    )
+                    raise RuntimeError(
+                        f"OpenLibrary returned retryable HTTP {response.status_code} "
+                        f"for {self._redact(query)!r}, page {page}, "
+                        f"after {attempt + 1} attempts."
+                    )
+                wait = backoff_seconds(attempt, response.headers.get("Retry-After"))
+                LOGGER.warning(
+                    "%s Retrying title=%r page=%s in %.1f seconds.",
+                    category,
+                    self._redact(query),
+                    page,
+                    wait,
+                )
+                response.close()
+                time.sleep(wait)
+                continue
+            if response.status_code != 200:
+                LOGGER.error(
+                    "[OPENLIBRARY] Unexpected HTTP %s for title=%r page=%s.",
+                    response.status_code,
+                    self._redact(query),
+                    page,
+                )
+                raise RuntimeError(
+                    f"OpenLibrary returned unexpected HTTP {response.status_code} "
+                    f"for {self._redact(query)!r}, page {page}."
+                )
+            if "html" not in response.headers.get("Content-Type", "").lower():
+                LOGGER.error(
+                    "[OPENLIBRARY] Expected HTML for title=%r page=%s; "
+                    "received Content-Type=%r. Preview: %s",
+                    self._redact(query),
+                    page,
+                    response.headers.get("Content-Type"),
+                    self._safe_preview(response.text),
+                )
+                raise RuntimeError(
+                    "OpenLibrary returned a non-HTML response for "
+                    f"{self._redact(query)!r}, page {page}."
+                )
+
+            parser = SearchResultsParser()
+            try:
+                parser.feed(response.text)
+                parser.close()
+            except Exception as exc:
+                LOGGER.error(
+                    "[HTML] Parsing failed for title=%r page=%s (%s). Preview: %s",
+                    self._redact(query),
+                    page,
+                    type(exc).__name__,
+                    self._safe_preview(response.text),
+                )
+                raise RuntimeError(
+                    f"Could not parse OpenLibrary HTML for "
+                    f"{self._redact(query)!r}, page {page}."
+                ) from None
+            if not parser.search_page:
+                LOGGER.error(
+                    "[HTML] Unexpected HTML for title=%r page=%s. Preview: %s",
+                    self._redact(query),
+                    page,
+                    self._safe_preview(response.text),
+                )
+                raise RuntimeError(
+                    f"OpenLibrary returned unexpected HTML for "
+                    f"{self._redact(query)!r}, page {page}."
+                )
+            if parser.total_results is None and parser.no_results:
+                parser.total_results = 0
+            if parser.total_results is None:
+                LOGGER.error(
+                    "[HTML] Search-page structure or result count was missing for "
+                    "title=%r page=%s. Preview: %s",
+                    self._redact(query),
+                    page,
+                    self._safe_preview(response.text),
+                )
+                raise RuntimeError(
+                    f"OpenLibrary HTML did not contain a result count for "
+                    f"{self._redact(query)!r}, "
+                    f"page {page}."
+                )
+
+            LOGGER.info(
+                "Parsed HTML search page %s for %r: %s total results, %s books.",
+                page,
+                self._redact(query),
+                parser.total_results,
+                len(parser.books),
+            )
+            return SearchPage(parser.total_results, tuple(parser.books))
+
+        raise RuntimeError(
+            f"HTML search exhausted its retry budget for "
+            f"{self._redact(query)!r}, page {page}."
         )
+
+    def _safe_preview(self, html: str) -> str:
+        preview = re.sub(
+            r"(?i)\b(set-cookie|cookie|proxy-authorization|authorization)\s*[:=]\s*[^<\r\n]*",
+            r"\1=[REDACTED]",
+            html,
+        )
+        preview = re.sub(r"<[^>]*>", " ", preview)
+        preview = re.sub(r"\s+", " ", preview).strip()
+        return self._redact(preview[:300])
 
 
 @dataclass(frozen=True)
 class RetrievalResult:
-    query: str
-    queries: tuple[str, ...]
-    works: tuple[Work, ...]
-    expected_total: int | None
-    retrieved_total: int
+    total_results: int
+    books: tuple[dict[str, Any], ...]
     page_count: int
-    pagination_status: str
     complete: bool
-    uncertainty: tuple[str, ...]
     errors: tuple[str, ...]
 
 
 class PaginationService:
-    def __init__(
-        self,
-        client: OpenLibrarySearchClient,
-        page_size: int,
-        max_pages: int,
-    ) -> None:
+    def __init__(self, client: OpenLibrarySearchClient) -> None:
         self.client = client
-        self.page_size = page_size
-        self.max_pages = max_pages
 
-    def _get_page(
-        self,
-        book_id: str,
-        query: str,
-        page_index: int,
-        offset: int,
-    ) -> SearchPage:
-        LOGGER.info(
-            "%s requesting Search page %s at offset %s.",
-            book_id,
-            page_index + 1,
-            offset,
-        )
-        return self.client.search_page(query, self.page_size, offset)
-
-    def _retrieve_query(
-        self, book_id: str, query: str
-    ) -> tuple[list[Work], int | None, int, int, bool, list[str], list[str]]:
-        expected: int | None = None
-        works_by_id: dict[str, Work] = {}
-        anonymous_works: list[Work] = []
-        uncertainty: list[str] = []
+    def retrieve(self, title: str) -> RetrievalResult:
+        first_page = self.client.search_page(title, 1)
+        total_results = first_page.total_results
+        total_pages = (total_results + PAGE_SIZE - 1) // PAGE_SIZE
+        pages_to_fetch = min(total_pages, MAX_SEARCH_PAGES)
+        books = list(first_page.books)
+        page_count = 1
         errors: list[str] = []
-        retrieved = 0
-        page_count = 0
-        offset = 0
 
-        for page_index in range(self.max_pages):
+        if total_pages > pages_to_fetch:
+            LOGGER.info(
+                "Limiting %r to the first %s of %s search pages.",
+                title,
+                pages_to_fetch,
+                total_pages,
+            )
+
+        for page_number in range(2, pages_to_fetch + 1):
             try:
-                page = self._get_page(book_id, query, page_index, offset)
+                page = self.client.search_page(title, page_number)
+                page_count += 1
+                if page.total_results != total_results:
+                    errors.append(
+                        f"Result count changed from {total_results} to "
+                        f"{page.total_results} on page {page_number}."
+                    )
+                books.extend(page.books)
             except Exception as exc:
                 traceback.print_exc()
-                errors.append(f"{type(exc).__name__}: {exc}")
+                errors.append(f"Page {page_number}: {type(exc).__name__}: {exc}")
                 break
-            page_count += 1
 
-            LOGGER.info(
-                "%s page %s: requested offset %s, received %s works, expected total %s.",
-                book_id,
-                page_index + 1,
-                offset,
-                len(page.docs),
-                page.num_found if page.num_found is not None else "unknown",
+        expected_books = min(total_results, pages_to_fetch * PAGE_SIZE)
+        if not errors and len(books) != expected_books:
+            errors.append(
+                f"Expected {expected_books} results from the first {pages_to_fetch} "
+                f"pages but parsed {len(books)}."
             )
-            if expected is not None and page.num_found is not None and expected != page.num_found:
-                uncertainty.append(
-                    f"numFound changed from {expected} to {page.num_found}"
-                )
-            if page.num_found is not None:
-                expected = page.num_found
-            else:
-                uncertainty.append("Open Library response omitted numFound")
-            if page.num_found_exact is False:
-                uncertainty.append("Open Library marked numFound as inexact")
-            start_mismatch = page.start is not None and page.start != offset
-            if start_mismatch:
-                uncertainty.append(
-                    f"response start {page.start} differed from requested offset {offset}"
-                )
-
-            actual_start = page.start if page.start is not None else offset
-            retrieved += len(page.docs)
-            for work in page.docs:
-                self._add_work(work, works_by_id, anonymous_works)
-            LOGGER.info(
-                "%s page %s returned %s documents; %s unique Work IDs; numFound=%s exact=%s.",
-                book_id,
-                page_index + 1,
-                len(page.docs),
-                len(works_by_id),
-                expected if expected is not None else "unknown",
-                page.num_found_exact if page.num_found_exact is not None else "unknown",
-            )
-
-            if start_mismatch:
-                errors.append("Inconsistent response start prevents completeness validation")
-                LOGGER.warning("%s pagination stopped: response start did not match offset.", book_id)
-                break
-
-            next_offset = actual_start + len(page.docs)
-            LOGGER.info(
-                "%s page %s next offset is %s.",
-                book_id,
-                page_index + 1,
-                next_offset,
-            )
-            if not page.docs:
-                if expected is not None and next_offset < expected:
-                    uncertainty.append("empty page before expected result total")
-                    errors.append("Search ended before all expected results were retrieved")
-                LOGGER.info("%s pagination stopped: response contained no documents.", book_id)
-                break
-            if page.num_found_exact is True and expected is not None and next_offset >= expected:
-                LOGGER.info(
-                    "%s pagination complete: reached exact expected total %s.",
-                    book_id,
-                    expected,
-                )
-                break
-            if page.num_found_exact is None and len(page.docs) < self.page_size:
-                if expected is not None and next_offset < expected:
-                    uncertainty.append("short page before expected result total")
-                    errors.append("Search ended before all expected results were retrieved")
-                LOGGER.info(
-                    "%s pagination stopped: response was shorter than the page size.",
-                    book_id,
-                )
-                break
-
-            offset = next_offset
-            LOGGER.info(
-                "%s pagination continues with page %s at offset %s.",
-                book_id,
-                page_index + 2,
-                offset,
-            )
-        else:
-            uncertainty.append(f"maximum page count ({self.max_pages}) reached")
-            errors.append("Maximum page count reached before completion")
-            LOGGER.warning(
-                "%s pagination stopped incomplete after maximum %s pages.",
-                book_id,
-                self.max_pages,
-            )
-
-        return (
-            list(works_by_id.values()) + anonymous_works,
-            expected,
-            retrieved,
-            page_count,
-            not errors,
-            uncertainty,
-            errors,
-        )
-
-    @staticmethod
-    def _add_work(
-        work: Work, works_by_id: dict[str, Work], anonymous_works: list[Work]
-    ) -> None:
-        if work.work_id:
-            works_by_id.setdefault(work.work_id, work)
-        else:
-            anonymous_works.append(work)
-
-    def retrieve(self, book_id: str, queries: tuple[str, ...]) -> RetrievalResult:
-        all_works: list[Work] = []
-        uncertainty: list[str] = []
-        errors: list[str] = []
-        expected: int | None = None
-        retrieved = 0
-        page_count = 0
-        complete = False
-        successful_query = queries[0]
-
-        for query in queries:
-            successful_query = query
-            LOGGER.info("%s searching with query %r.", book_id, query)
-            (
-                works,
-                expected,
-                retrieved,
-                pages,
-                complete,
-                notes,
-                failures,
-            ) = self._retrieve_query(book_id, query)
-            all_works = works
-            uncertainty.extend(notes)
-            errors.extend(failures)
-            page_count += pages
-            if works or query == queries[-1]:
-                if not works and query != queries[-1]:
-                    LOGGER.info(
-                        "%s primary search returned no Works; trying fallback query.",
-                        book_id,
-                    )
-                break
-
-        status = "COMPLETE" if complete else ("INCOMPLETE" if errors or uncertainty else "UNKNOWN")
+        complete = not errors and len(books) == expected_books
         return RetrievalResult(
-            successful_query,
-            queries,
-            tuple(all_works),
-            expected,
-            retrieved,
+            total_results,
+            tuple(books),
             page_count,
-            status,
             complete,
-            tuple(dict.fromkeys(uncertainty)),
             tuple(errors),
         )
