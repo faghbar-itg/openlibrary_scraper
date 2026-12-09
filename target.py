@@ -1,12 +1,24 @@
+import json
 import logging
+import time
 from datetime import date, timedelta
+from pathlib import Path
 
-from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError, expect
+from playwright.sync_api import (
+    Error as PlaywrightError,
+    Page,
+    Response,
+    TimeoutError as PlaywrightTimeoutError,
+    expect,
+)
 
 
 logger = logging.getLogger(__name__)
 
 TARGET_URL = "https://www.saudia.com/"
+AIR_BOUNDS_URL = "https://dapi.saudia.com/airsearch/search/air-bounds"
+RAW_RESPONSE_PATH = Path("data") / "saudia_raw_response.json"
+AIR_BOUNDS_TIMEOUT_S = 60
 NEXT_MONTH_SELECTOR = "th.next.available, .next.available"
 MAX_MONTH_CLICKS = 3
 POPUP_TIMEOUT_MS = 8000
@@ -15,6 +27,9 @@ COOKIE_TIMEOUT_MS = 5000
 
 def open_target_website(page: Page) -> None:
     """Open the target website in the supplied Playwright page."""
+    captured: list[Response] = []
+    page.on("response", lambda response: collect_air_bounds(response, captured))
+
     logger.info("Opening target website: %s", TARGET_URL)
     try:
         page.goto(
@@ -34,6 +49,55 @@ def open_target_website(page: Page) -> None:
     click_continue(page)
     search_flights(page)
     confirm_popup(page)
+    wait_and_save_air_bounds(page, captured)
+
+
+def collect_air_bounds(response: Response, captured: list[Response]) -> None:
+    """Keep only the matching POST response for later processing."""
+    if (
+        response.request.method != "POST"
+        or response.url.split("?", 1)[0].rstrip("/") != AIR_BOUNDS_URL
+    ):
+        return
+    captured.append(response)
+
+
+def wait_and_save_air_bounds(
+    page: Page,
+    captured: list[Response],
+) -> bool:
+    deadline, processed = time.monotonic() + AIR_BOUNDS_TIMEOUT_S, 0
+    while time.monotonic() < deadline:
+        if processed < len(captured):
+            response = captured[processed]
+            processed += 1
+            logger.info("air-bounds response received (HTTP %s)", response.status)
+            if not response.ok:
+                logger.error("air-bounds capture failed: HTTP %s", response.status)
+            else:
+                try:
+                    data = response.json()
+                except (PlaywrightError, ValueError) as exc:
+                    logger.error("Invalid air-bounds JSON response: %s", exc)
+                else:
+                    try:
+                        RAW_RESPONSE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                        with RAW_RESPONSE_PATH.open("w", encoding="utf-8") as file:
+                            json.dump(data, file, ensure_ascii=False, indent=2)
+                    except OSError:
+                        logger.exception("Could not write %s", RAW_RESPONSE_PATH)
+                        return False
+                    logger.info(
+                        "air-bounds capture succeeded (HTTP %s). Saved to: %s",
+                        response.status,
+                        RAW_RESPONSE_PATH.resolve(),
+                    )
+                    return True
+        else:
+            page.wait_for_timeout(250)
+
+    logger.error("Timed out waiting for %s", "air-bounds response" if not captured else "valid air-bounds response")
+    return False
 
 
 def decline_cookies(page: Page) -> None:
