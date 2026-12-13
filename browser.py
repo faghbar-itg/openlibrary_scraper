@@ -181,6 +181,11 @@ def start_browser() -> Tuple[Playwright, Browser, CDPSession, Page]:
         cdp_session.on("Fetch.authRequired", handle_auth_required)
         cdp_session.send("Fetch.enable", {"handleAuthRequests": True})
         logger.info("Proxy authentication handling enabled")
+
+        # Chrome only caches the proxy login after a simple first request;
+        # starting with a heavy site fails with ERR_INVALID_AUTH_CREDENTIALS
+        page.goto(PROXY_VERIFICATION_URL, wait_until="domcontentloaded")
+        logger.info("Proxy login warmed up")
         return playwright, browser_connection, cdp_session, page
     except Exception:
         if cdp_session is not None:
@@ -215,13 +220,19 @@ def disconnect_browser(
     browser_connection: Browser,
     cdp_session: CDPSession,
 ) -> None:
-    """Disconnect Playwright while leaving the Chrome window open."""
+    """Disconnect Playwright and close the Chrome window."""
     logger.info("Detaching Playwright from Chrome")
     try:
         cdp_session.detach()
     finally:
         try:
+            browser_connection.new_browser_cdp_session().send("Browser.close")
+        except Exception as error:
+            logger.error("Failed to close Chrome (%s)", type(error).__name__)
+        try:
             browser_connection.close()
+        except Exception:
+            pass
         finally:
             playwright.stop()
-    logger.info("Playwright disconnected; Chrome remains open")
+    logger.info("Playwright disconnected; Chrome closed")

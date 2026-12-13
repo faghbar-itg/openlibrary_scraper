@@ -44,7 +44,6 @@ def run_application() -> None:
         logger.info("Browser initialized successfully")
 
         target.open_target_website(page)
-        wait_for_enter(page)
 
         logger.info("Automation execution completed")
     finally:

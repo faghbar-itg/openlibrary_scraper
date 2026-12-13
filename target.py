@@ -1,244 +1,229 @@
 import json
 import logging
+import runpy
 import time
 from datetime import date, timedelta
 from pathlib import Path
 
-from playwright.sync_api import (
-    Error as PlaywrightError,
-    Page,
-    Response,
-    TimeoutError as PlaywrightTimeoutError,
-    expect,
-)
-
+from playwright.sync_api import Page
 
 logger = logging.getLogger(__name__)
 
-TARGET_URL = "https://www.saudia.com/"
-AIR_BOUNDS_URL = "https://dapi.saudia.com/airsearch/search/air-bounds"
-RAW_RESPONSE_PATH = Path("data") / "saudia_raw_response.json"
-AIR_BOUNDS_TIMEOUT_S = 60
-NEXT_MONTH_SELECTOR = "th.next.available, .next.available"
-MAX_MONTH_CLICKS = 3
-POPUP_TIMEOUT_MS = 8000
-COOKIE_TIMEOUT_MS = 5000
+HOME_URL = "https://www.saudia.com/"
+TOKEN_URL = "https://www.saudia.com/olfe-to-done-Eye-owe-fore-tothe-so-preciall-She-"
+AUTH_URL = "https://dapi.saudia.com/session/auth/web/token/initialization"
+SEARCH_URL = "https://dapi.saudia.com/airsearch/search/air-bounds"
+
+# Maps each captured POST endpoint to its request number
+ENDPOINTS = {TOKEN_URL: 1, AUTH_URL: 2, SEARCH_URL: 3}
+
+DATA_DIR = Path("data")
+TOKEN_PATH = DATA_DIR / "saudia_response_1_token.json"
+AUTH_PATH = DATA_DIR / "saudia_response_2_auth.json"
+RAW_RESPONSE_PATH = DATA_DIR / "saudia_raw_response.json"
+SAVED_PATHS = {1: TOKEN_PATH, 2: AUTH_PATH}
+
+TIMEOUT_S = 60
+INITIAL_WAIT_MS = 5000
+
+
+def mask(value) -> str:
+    """Hide a secret, keeping only its first characters and length."""
+    return f"{str(value)[:4]}... ({len(str(value))} chars)" if value else "MISSING"
+
+
+def save_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def capture_responses(page: Page) -> tuple[dict, dict]:
+    """Reload the homepage and capture the first JSON response of requests 1 and 2.
+
+    Returns the response bodies and the originating request headers, keyed by request number.
+    """
+    bodies, headers = {}, {}
+
+    def on_response(response):
+        request = response.request
+        key = ENDPOINTS.get(request.url.split("?")[0])
+
+        if request.method != "POST" or not key or key in bodies:
+            return
+
+        try:
+            bodies[key] = response.json()
+        except Exception as e:
+            logger.warning("[RESPONSE %s] HTTP %s, not JSON: %s", key, response.status, e)
+            return
+
+        try:
+            headers[key] = request.all_headers()
+        except Exception:
+            headers[key] = {}
+
+        logger.info("[RESPONSE %s] HTTP %s, JSON captured", key, response.status)
+
+    if not page.url.startswith(HOME_URL):
+        page.goto(HOME_URL, wait_until="domcontentloaded")
+        page.wait_for_timeout(INITIAL_WAIT_MS)
+
+    # The listener must be registered before reloading
+    page.on("response", on_response)
+
+    try:
+        logger.info("Reloading Saudia homepage to capture network traffic...")
+        page.reload(wait_until="domcontentloaded")
+
+        deadline = time.monotonic() + TIMEOUT_S
+        while not {1, 2} <= bodies.keys() and time.monotonic() < deadline:
+            page.wait_for_timeout(500)
+    finally:
+        page.remove_listener("response", on_response)
+
+    return bodies, headers
 
 
 def open_target_website(page: Page) -> None:
-    """Open the target website in the supplied Playwright page."""
-    captured: list[Response] = []
-    page.on("response", lambda response: collect_air_bounds(response, captured))
+    """Capture and verify the automatic Saudia API calls, then run the search."""
+    bodies, headers = capture_responses(page)
 
-    logger.info("Opening target website: %s", TARGET_URL)
-    try:
-        page.goto(
-            TARGET_URL,
-            wait_until="domcontentloaded",
-            timeout=60000,
-        )
-    except PlaywrightTimeoutError:
-        logger.exception("Navigation timed out; current URL: %s", page.url)
-        return
+    for key, path in SAVED_PATHS.items():
+        if key in bodies:
+            save_json(path, bodies[key])
+            logger.info("[SAVED %s] %s", key, path)
 
-    logger.info("Website navigation completed: %s", page.url)
-    decline_cookies(page)
-    select_trip_type(page)
-    fill_flight_locations(page)
-    fill_departure_date(page)
-    click_continue(page)
-    search_flights(page)
-    confirm_popup(page)
-    wait_and_save_air_bounds(page, captured)
+    token_data = bodies.get(1, {})
+    token = token_data.get("token")
+    logger.info("STAGE 1: SECURITY TOKEN")
+    logger.info("Response captured: %s", 1 in bodies)
+    logger.info("token: %s", mask(token))
+    logger.info("renewInSec: %s", token_data.get("renewInSec"))
+    logger.info("cookieDomain: %s", token_data.get("cookieDomain"))
 
+    auth_data = bodies.get(2, {})
+    logger.info("STAGE 2: SESSION AUTHENTICATION")
+    logger.info("Response captured: %s", 2 in bodies)
+    logger.info(
+        "x-d-token matches Stage 1: %s",
+        bool(token and headers.get(2, {}).get("x-d-token") == token),
+    )
+    logger.info("token_type: %s", auth_data.get("token_type"))
+    logger.info("access_token: %s", mask(auth_data.get("access_token")))
+    logger.info("session_id: %s", mask(auth_data.get("session_id")))
 
-def collect_air_bounds(response: Response, captured: list[Response]) -> None:
-    """Keep only the matching POST response for later processing."""
-    if (
-        response.request.method != "POST"
-        or response.url.split("?", 1)[0].rstrip("/") != AIR_BOUNDS_URL
-    ):
-        return
-    captured.append(response)
+    logger.info("STAGE 3: AIR BOUNDS SEARCH")
+    if 1 in bodies and 2 in bodies:
+        search_air_bounds(page)
+    else:
+        logger.warning("Requests 1 and 2 were not captured; skipping the search.")
 
 
-def wait_and_save_air_bounds(
-    page: Page,
-    captured: list[Response],
-) -> bool:
-    deadline, processed = time.monotonic() + AIR_BOUNDS_TIMEOUT_S, 0
+def wait_for_saved_responses() -> tuple[dict | None, dict | None]:
+    """Wait until the saved responses of requests 1 and 2 are readable."""
+    deadline = time.monotonic() + TIMEOUT_S
+
     while time.monotonic() < deadline:
-        if processed < len(captured):
-            response = captured[processed]
-            processed += 1
-            logger.info("air-bounds response received (HTTP %s)", response.status)
-            if not response.ok:
-                logger.error("air-bounds capture failed: HTTP %s", response.status)
-            else:
-                try:
-                    data = response.json()
-                except (PlaywrightError, ValueError) as exc:
-                    logger.error("Invalid air-bounds JSON response: %s", exc)
-                else:
-                    try:
-                        RAW_RESPONSE_PATH.parent.mkdir(parents=True, exist_ok=True)
-                        with RAW_RESPONSE_PATH.open("w", encoding="utf-8") as file:
-                            json.dump(data, file, ensure_ascii=False, indent=2)
-                    except OSError:
-                        logger.exception("Could not write %s", RAW_RESPONSE_PATH)
-                        return False
-                    logger.info(
-                        "air-bounds capture succeeded (HTTP %s). Saved to: %s",
-                        response.status,
-                        RAW_RESPONSE_PATH.resolve(),
-                    )
-                    return True
-        else:
-            page.wait_for_timeout(250)
+        try:
+            token_data = json.loads(TOKEN_PATH.read_text(encoding="utf-8"))
+            auth_data = json.loads(AUTH_PATH.read_text(encoding="utf-8"))
+            if token_data.get("token") and auth_data.get("access_token"):
+                return token_data, auth_data
+        except (OSError, ValueError):
+            pass
 
-    logger.error("Timed out waiting for %s", "air-bounds response" if not captured else "valid air-bounds response")
-    return False
+        time.sleep(0.5)
+
+    return None, None
 
 
-def decline_cookies(page: Page) -> None:
-    """Decline the cookie banner if it appears."""
-    logger.info("Checking for cookie banner")
+def build_headers(token_data: dict, auth_data: dict) -> dict:
+    return {
+        "accept": "application/json",
+        "accept-language": "en-US,en;q=0.9,ar-EG;q=0.8,ar;q=0.7",
+        "authorization": f"{auth_data.get('token_type', 'Bearer')} {auth_data['access_token']}",
+        "content-type": "application/json",
+        "origin": "https://www.saudia.com",
+        "platform": "Web",
+        "priority": "u=1, i",
+        "referer": HOME_URL,
+        "saa-session-id": auth_data.get("session_id", ""),
+        "sec-ch-ua": '"Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+        ),
+        "x-api-version": "4",
+        "x-d-token": token_data["token"],
+    }
 
-    # Class taken from the banner's button: more specific than the text alone
-    decline_button = page.locator("button.declineButton")
-    try:
-        decline_button.first.wait_for(state="visible", timeout=COOKIE_TIMEOUT_MS)
-    except PlaywrightTimeoutError:
-        logger.info("Cookie banner did not appear, continuing")
+
+def build_payload(departure: date) -> dict:
+    return {
+        "region": "KSA",
+        "fromRegion": "KSA",
+        "toRegion": "KSA",
+        "airBoundsSearchInputs": {
+            "itineraries": [
+                {
+                    "originLocationCode": "JED",
+                    "destinationLocationCode": "RUH",
+                    "departureDateTime": f"{departure.isoformat()}T00:00:00.000",
+                    "directFlights": False,
+                    "isRequestedBound": True,
+                }
+            ],
+            "travelers": [{"passengerTypeCode": "ADT"}],
+            "commercialFareFamilies": ["NCFFGUESTN", "NCFFBUSN", "NCFFFIRSTN"],
+            "searchPreferences": {
+                "showUnavailableEntries": False,
+                "showMilesPrice": False,
+                "showSoldOut": True,
+                "includeWaitlist": False,
+            },
+        },
+        "offerCodeAvailabilityInput": {
+            "channel": "WEB",
+            "pointOfSale": "SA",
+            "currencyCode": "SAR",
+            "language": "EN",
+        },
+    }
+
+
+def search_air_bounds(page: Page) -> None:
+    """Send the air-bounds search using the freshly saved token and session."""
+    token_data, auth_data = wait_for_saved_responses()
+
+    if not token_data:
+        logger.error("Saved responses 1 and 2 are missing; cannot send the search.")
         return
 
-    decline_button.first.click()
-    decline_button.first.wait_for(state="hidden", timeout=5000)
-    logger.info("Cookies declined")
+    tomorrow = date.today() + timedelta(days=1)
+    logger.info("Searching JED -> RUH for %s...", tomorrow.isoformat())
 
-
-def select_trip_type(page: Page) -> None:
-    """Select the One Way trip option."""
-    logger.info("Selecting One Way trip type")
-    page.locator('input[type="radio"][value="one-way"]').check()
-    logger.info("One Way trip type selected")
-
-
-def select_airport(
-    page: Page,
-    field_label: str,
-    search_text: str,
-    iata_code: str,
-) -> None:
-    """
-    Type a few characters in an airport combobox, wait for the autocomplete
-    list, then pick the option whose IATA code matches `iata_code`.
-    """
-    logger.info("Selecting %s airport: %s (%s)", field_label, search_text, iata_code)
-
-    field = page.get_by_role("combobox", name=field_label, exact=True)
-    field.wait_for(state="visible", timeout=15000)
-
-    field.click()
-    field.fill("")
-    field.press_sequentially(search_text, delay=120)
-
-    panel = page.locator("div.mat-mdc-autocomplete-panel")
-    panel.wait_for(state="visible", timeout=10000)
-
-    option = panel.locator("mat-option").filter(
-        has=page.locator("button.button", has_text=iata_code)
+    response = page.context.request.post(
+        SEARCH_URL,
+        params={"guestOfficeId": "JEDSV08AA", "lang": "en-SA"},
+        headers=build_headers(token_data, auth_data),
+        data=json.dumps(build_payload(tomorrow)),
+        timeout=TIMEOUT_S * 1000,
     )
-    option.first.wait_for(state="visible", timeout=10000)
-    option.first.click()
+    logger.info("HTTP %s", response.status)
 
-    panel.wait_for(state="hidden", timeout=5000)
-    logger.info("%s selected. Input value: %s", field_label, field.input_value())
-
-
-def fill_flight_locations(page: Page) -> None:
-    """Select Jeddah (JED) as origin and Riyadh (RUH) as destination."""
-    select_airport(page, field_label="From", search_text="Jed", iata_code="JED")
-    select_airport(page, field_label="To", search_text="Riy", iata_code="RUH")
-    logger.info("Both flight locations selected successfully")
-
-
-def get_departure_date() -> date:
-    """Return tomorrow's date (timedelta handles month/year rollover)."""
-    return date.today() + timedelta(days=1)
-
-
-def format_calendar_label(d: date) -> str:
-    """Format like the calendar's aria-label, e.g. 'Sunday, 6 December 2026'."""
-    return f"{d.strftime('%A')}, {d.day} {d.strftime('%B')} {d.year}"
-
-
-def fill_departure_date(page: Page) -> None:
-    """Open the calendar and select tomorrow's date."""
-    label = format_calendar_label(get_departure_date())
-    logger.info("Selecting departure date: %s", label)
-
-    page.get_by_label("Open calendar").first.click()
-
-    # Prefix match: the real label continues with "flights starting SAR ..."
-    day_cell = page.locator(f'td.available[aria-label^="{label}"]')
-
-    for _ in range(MAX_MONTH_CLICKS):
-        if day_cell.count() > 0:
-            break
-        logger.info("Date not visible, moving to next month")
-        page.locator(NEXT_MONTH_SELECTOR).first.click()
-
-    day_cell.first.wait_for(state="visible", timeout=10000)
-    day_cell.first.click()
-
-    logger.info("Departure date selected: %s", label)
-
-
-def click_continue(page: Page) -> None:
-    """Wait for the calendar's Continue button to be enabled, then click it."""
-    logger.info("Clicking Continue (calendar)")
-
-    continue_button = (
-        page.locator("div.buttons_input")
-        .get_by_role("button", name="Continue", exact=True)
-    )
-    expect(continue_button).to_be_enabled(timeout=10000)
-    continue_button.click()
-
-    logger.info("Calendar Continue clicked")
-
-
-def search_flights(page: Page) -> None:
-    """Click the Search Flights button (passenger/class stays as default)."""
-    logger.info("Clicking Search Flights")
-
-    search_button = page.get_by_role("button", name="Search Flights", exact=True)
-    expect(search_button).to_be_enabled(timeout=10000)
-    search_button.click()
-
-    logger.info("Search Flights clicked")
-
-
-def confirm_popup(page: Page) -> None:
-    """
-    Wait for the 'Riyadh flights update' popup and click its Continue button.
-    The popup is optional: if it doesn't appear, the flow continues.
-    """
-    logger.info("Waiting for the flights update popup")
-
-    dialog_title = page.get_by_role("heading", name="Riyadh flights update")
     try:
-        dialog_title.wait_for(state="visible", timeout=POPUP_TIMEOUT_MS)
-    except PlaywrightTimeoutError:
-        logger.info("Popup did not appear, continuing without it")
+        body = response.json()
+    except Exception as e:
+        logger.error("Response is not JSON: %s\n%s", e, response.text()[:500])
         return
 
-    # Scoped to the dialog actions to avoid the calendar's Continue button
-    popup_continue = page.locator("mat-dialog-actions").get_by_role(
-        "button", name="Continue", exact=True
-    )
-    popup_continue.click()
+    save_json(RAW_RESPONSE_PATH, body)
+    logger.info("[SAVED 3] %s", RAW_RESPONSE_PATH)
 
-    dialog_title.wait_for(state="hidden", timeout=10000)
-    logger.info("Popup Continue clicked and popup closed")
+    # Build the processed results directly from the raw response
+    runpy.run_path(str(Path(__file__).with_name("process_flights.py")))
