@@ -1,49 +1,30 @@
 import logging
-import threading
+import asyncio
 from typing import Optional
 
 import browser
 import target
-from playwright.sync_api import Browser, CDPSession, Page, Playwright
+from playwright.async_api import Browser, CDPSession, Playwright
 
 
 logger = logging.getLogger(__name__)
 
 
-def wait_for_enter(page: Page) -> None:
-    """Wait for Enter while allowing Playwright to process browser events."""
-    logger.info("Press ENTER to disconnect from Chrome")
-    enter_pressed = threading.Event()
-
-    def read_enter() -> None:
-        try:
-            input()
-        except EOFError:
-            logger.warning("Standard input closed; disconnecting from Chrome")
-        finally:
-            enter_pressed.set()
-
-    threading.Thread(
-        target=read_enter,
-        name="enter-waiter",
-        daemon=True,
-    ).start()
-
-    while not enter_pressed.is_set():
-        page.wait_for_timeout(250)
-
-
-def run_application() -> None:
+async def run_application() -> None:
     """Run the automation and always disconnect Playwright afterward."""
     playwright: Optional[Playwright] = None
     browser_connection: Optional[Browser] = None
     cdp_session: Optional[CDPSession] = None
+    extra_sessions: list[CDPSession] = []
 
     try:
-        playwright, browser_connection, cdp_session, page = browser.start_browser()
+        playwright, browser_connection, cdp_session, page = await browser.start_browser()
         logger.info("Browser initialized successfully")
 
-        target.open_target_website(page)
+        pages, extra_sessions = await browser.create_search_pages(
+            browser_connection, page, len(target.SEARCHES), target.MAX_TABS_PER_WINDOW
+        )
+        await target.run_searches(pages, target.SEARCHES)
 
         logger.info("Automation execution completed")
     finally:
@@ -52,11 +33,15 @@ def run_application() -> None:
             and browser_connection is not None
             and cdp_session is not None
         ):
-            browser.disconnect_browser(
-                playwright,
-                browser_connection,
-                cdp_session,
-            )
+            try:
+                for session in extra_sessions:
+                    await session.detach()
+            finally:
+                await browser.disconnect_browser(
+                    playwright,
+                    browser_connection,
+                    cdp_session,
+                )
 
 
 def main() -> None:
@@ -69,7 +54,7 @@ def main() -> None:
     logger.info("Application starting")
 
     try:
-        run_application()
+        asyncio.run(run_application())
     except KeyboardInterrupt:
         logger.warning("Application interrupted by user")
         raise SystemExit(130) from None
